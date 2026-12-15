@@ -510,6 +510,15 @@ static void flb_output_free_properties(struct flb_output_instance *ins)
     if (ins->tls_ciphers) {
         flb_sds_destroy(ins->tls_ciphers);
     }
+    if (ins->tls_spiffe_fd_path) {
+        flb_sds_destroy(ins->tls_spiffe_fd_path);
+    }
+    if (ins->tls_spiffe_allowed_ids) {
+        flb_sds_destroy(ins->tls_spiffe_allowed_ids);
+    }
+    if (ins->tls_spiffe_allowed_id_prefixes) {
+        flb_sds_destroy(ins->tls_spiffe_allowed_id_prefixes);
+    }
     if (ins->tls_proxy_ca_path) {
         flb_sds_destroy(ins->tls_proxy_ca_path);
     }
@@ -1148,7 +1157,7 @@ static inline int instance_id(struct flb_config *config)
 {
     struct flb_output_instance *ins;
 
-    if (mk_list_size(&config->outputs) == 0) {
+    if (mk_list_is_empty(&config->outputs) == 0) {
         return 0;
     }
 
@@ -1507,6 +1516,27 @@ static inline int prop_key_check(const char *key, const char *kv, int k_len)
     return -1;
 }
 
+/*
+ * A property with an empty value is only stored when it belongs to the plugin:
+ * the plugin decides what an unset value means. Core properties and the ones
+ * owned by shared components (net, oauth2, HTTP server, etc) need a value.
+ */
+static int property_allows_empty_value(struct flb_output_instance *ins,
+                                       const char *k)
+{
+    if ((ins->p->flags & FLB_OUTPUT_HTTP_SERVER) != 0 &&
+        flb_http_server_property_is_allowed(k) == FLB_TRUE) {
+        return FLB_FALSE;
+    }
+
+    /* plugins without a config map validate their own properties */
+    if (ins->p->config_map == NULL) {
+        return FLB_TRUE;
+    }
+
+    return flb_config_map_property_exists(ins->p->config_map, k);
+}
+
 /* Override a configuration property for the given input_instance plugin */
 int flb_output_set_property(struct flb_output_instance *ins,
                             const char *k, const char *v)
@@ -1741,6 +1771,45 @@ int flb_output_set_property(struct flb_output_instance *ins,
     else if (prop_key_check("tls.ciphers", k, len) == 0) {
         flb_utils_set_plugin_string_property("tls.ciphers", &ins->tls_ciphers, tmp);
     }
+    else if (strncasecmp("tls.spiffe.", k, 11) == 0 && tmp == NULL) {
+        /*
+         * No value, e.g. a variable which is not set. To take it as "not
+         * configured" would silently drop the restriction it is there for.
+         */
+        flb_error("[config] %s: configuration property '%s' has an empty value",
+                  ins->p->name, k);
+        return -1;
+    }
+    else if (prop_key_check("tls.spiffe.fd_path", k, len) == 0) {
+        flb_utils_set_plugin_string_property("tls.spiffe.fd_path", &ins->tls_spiffe_fd_path, tmp);
+    }
+    else if (prop_key_check("tls.spiffe.allowed_ids", k, len) == 0) {
+        /*
+         * A second value would replace the first one, which is what a YAML
+         * sequence turns into: the list would silently lose entries.
+         */
+        if (ins->tls_spiffe_allowed_ids != NULL) {
+            flb_error("[config] %s: 'tls.spiffe.allowed_ids' is set more than "
+                      "once, write the SPIFFE IDs as one comma separated list",
+                      ins->p->name);
+            flb_sds_destroy(tmp);
+            return -1;
+        }
+        flb_utils_set_plugin_string_property("tls.spiffe.allowed_ids",
+                                             &ins->tls_spiffe_allowed_ids, tmp);
+    }
+    else if (prop_key_check("tls.spiffe.allowed_id_prefixes", k, len) == 0) {
+        if (ins->tls_spiffe_allowed_id_prefixes != NULL) {
+            flb_error("[config] %s: 'tls.spiffe.allowed_id_prefixes' is set "
+                      "more than once, write the prefixes as one comma "
+                      "separated list", ins->p->name);
+            flb_sds_destroy(tmp);
+            return -1;
+        }
+        flb_utils_set_plugin_string_property("tls.spiffe.allowed_id_prefixes",
+                                             &ins->tls_spiffe_allowed_id_prefixes,
+                                             tmp);
+    }
     else if (prop_key_check("tls.proxy.verify", k, len) == 0 && tmp) {
         ins->tls_proxy_verify = flb_utils_bool(tmp);
         flb_sds_destroy(tmp);
@@ -1797,6 +1866,12 @@ int flb_output_set_property(struct flb_output_instance *ins,
         flb_sds_destroy(tmp);
     }
     else {
+        if (tmp == NULL && property_allows_empty_value(ins, k) == FLB_FALSE) {
+            flb_error("[config] %s: configuration property '%s' has an empty value",
+                      ins->p->name, k);
+            return -1;
+        }
+
         /*
          * Create the property, we don't pass the value since we will
          * map it directly to avoid an extra memory allocation.
@@ -1842,6 +1917,16 @@ int flb_output_enable_multi_threading(struct flb_output_instance *ins, struct fl
 {
     /* Multi-threading enabled ? (through 'workers' property) */
     if (ins->tp_workers > 0) {
+        /*
+         * Proxy (Go) outputs reach this function twice: from the proxy
+         * cb_init and from flb_output_init_all(). The pool is created once
+         * per instance, so flb_output_thread_pool_destroy() stops and joins
+         * every worker thread.
+         */
+        if (ins->tp) {
+            return 0;
+        }
+
         if(flb_output_thread_pool_create(config, ins) != 0) {
             flb_output_instance_destroy(ins);
             return -1;
@@ -1890,7 +1975,7 @@ int flb_output_net_property_check(struct flb_output_instance *ins,
      * Validate 'net.*' properties: if the plugin use the Upstream interface,
      * it might receive some networking settings.
      */
-    if (mk_list_size(&ins->net_properties) > 0) {
+    if (mk_list_is_empty(&ins->net_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->net_properties,
                                               ins->net_config_map);
@@ -1922,7 +2007,7 @@ int flb_output_oauth2_property_check(struct flb_output_instance *ins,
      * Validate 'oauth2*' properties: if the plugin uses OAuth2,
      * it might receive OAuth2 settings.
      */
-    if (mk_list_size(&ins->oauth2_properties) > 0) {
+    if (mk_list_is_empty(&ins->oauth2_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->oauth2_properties,
                                               ins->oauth2_config_map);
@@ -1954,7 +2039,7 @@ static int flb_output_http_server_property_check(struct flb_output_instance *ins
         }
     }
 
-    if (mk_list_size(&ins->http_server_properties) > 0) {
+    if (mk_list_is_empty(&ins->http_server_properties) != 0) {
         ret = flb_config_map_properties_check(ins->p->name,
                                               &ins->http_server_properties,
                                               ins->http_server_config_map);
@@ -1996,7 +2081,6 @@ int flb_output_plugin_property_check(struct flb_output_instance *ins,
 
             moved->val = kv->val;
             kv->val = NULL;
-            mk_list_del(&kv->_head);
             flb_kv_item_destroy(kv);
         }
     }
@@ -2315,20 +2399,65 @@ int flb_output_init_all(struct flb_config *config)
 
 #ifdef FLB_HAVE_TLS
         if (ins->use_tls == FLB_TRUE) {
-            ins->tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
-                                      ins->tls_verify,
-                                      ins->tls_debug,
-                                      ins->tls_vhost,
-                                      ins->tls_ca_path,
-                                      ins->tls_ca_file,
-                                      ins->tls_crt_file,
-                                      ins->tls_key_file,
-                                      ins->tls_key_passwd);
+            if (ins->tls_spiffe_fd_path != NULL &&
+                (ins->tls_ca_path != NULL || ins->tls_ca_file != NULL ||
+                 ins->tls_crt_file != NULL || ins->tls_key_file != NULL ||
+                 ins->tls_key_passwd != NULL)) {
+                flb_error("[output %s] 'tls.spiffe.fd_path' cannot be combined "
+                          "with tls.ca_path, tls.ca_file, tls.crt_file, "
+                          "tls.key_file or tls.key_passwd",
+                          ins->name);
+                flb_output_instance_destroy(ins);
+                return -1;
+            }
+
+            if (ins->tls_spiffe_fd_path != NULL) {
+                ins->tls = flb_tls_create_spiffe(FLB_TLS_CLIENT_MODE,
+                                                 ins->tls_verify,
+                                                 ins->tls_debug,
+                                                 ins->tls_vhost,
+                                                 ins->tls_spiffe_fd_path);
+            }
+            else {
+                ins->tls = flb_tls_create(FLB_TLS_CLIENT_MODE,
+                                          ins->tls_verify,
+                                          ins->tls_debug,
+                                          ins->tls_vhost,
+                                          ins->tls_ca_path,
+                                          ins->tls_ca_file,
+                                          ins->tls_crt_file,
+                                          ins->tls_key_file,
+                                          ins->tls_key_passwd);
+            }
             if (!ins->tls) {
                 flb_error("[output %s] error initializing TLS context",
                           ins->name);
                 flb_output_instance_destroy(ins);
                 return -1;
+            }
+
+            if (ins->tls_spiffe_allowed_ids != NULL) {
+                ret = flb_tls_set_spiffe_allowed_ids(ins->tls,
+                                                     ins->tls_spiffe_allowed_ids);
+                if (ret != 0) {
+                    flb_error("[output %s] error setting up the allowed "
+                              "SPIFFE IDs in TLS context",
+                              ins->name);
+                    flb_output_instance_destroy(ins);
+                    return -1;
+                }
+            }
+
+            if (ins->tls_spiffe_allowed_id_prefixes != NULL) {
+                ret = flb_tls_set_spiffe_allowed_id_prefixes(ins->tls,
+                                                             ins->tls_spiffe_allowed_id_prefixes);
+                if (ret != 0) {
+                    flb_error("[output %s] error setting up the allowed "
+                              "SPIFFE ID prefixes in TLS context",
+                              ins->name);
+                    flb_output_instance_destroy(ins);
+                    return -1;
+                }
             }
 
             if (ins->tls_verify_hostname == FLB_TRUE) {
@@ -2459,7 +2588,7 @@ int flb_output_init_all(struct flb_config *config)
         }
 
         /* Check OAuth2 properties if any */
-        if (mk_list_size(&ins->oauth2_properties) > 0) {
+        if (mk_list_is_empty(&ins->oauth2_properties) != 0) {
             if (flb_output_oauth2_property_check(ins, config) == -1) {
                 flb_output_instance_destroy(ins);
                 return -1;
@@ -2467,7 +2596,7 @@ int flb_output_init_all(struct flb_config *config)
         }
 
         if ((p->flags & FLB_OUTPUT_HTTP_SERVER) != 0 ||
-            mk_list_size(&ins->http_server_properties) > 0) {
+            mk_list_is_empty(&ins->http_server_properties) != 0) {
             if (flb_output_http_server_property_check(ins, config) == -1) {
                 flb_output_instance_destroy(ins);
                 return -1;
@@ -2486,7 +2615,7 @@ int flb_output_init_all(struct flb_config *config)
             flb_output_instance_destroy(ins);
             return -1;
         }
-        if (ins->tp_workers != 0 || mk_list_size(&ins->oauth2_properties) > 0 ||
+        if (ins->tp_workers != 0 || mk_list_is_empty(&ins->oauth2_properties) != 0 ||
             flb_output_get_property("proxy", ins)) {
             flb_error("[output] browser transport requires workers=0; proxy and OAuth2 are unsupported");
             flb_output_instance_destroy(ins);

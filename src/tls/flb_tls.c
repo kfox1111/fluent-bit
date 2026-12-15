@@ -80,7 +80,7 @@ struct flb_config_map tls_configmap[] = {
     },
     {
      FLB_CONFIG_MAP_STR, "tls.key_passwd", NULL,
-     0, FLB_FALSE, 0,
+     FLB_CONFIG_MAP_SENSITIVE, FLB_FALSE, 0,
      "Optional password for tls.key_file file"
     },
 
@@ -118,6 +118,29 @@ struct flb_config_map tls_configmap[] = {
      FLB_CONFIG_MAP_STR, "tls.ciphers", NULL,
      0, FLB_FALSE, 0,
      "Specify TLS ciphers up to TLSv1.2"
+    },
+
+    {
+     FLB_CONFIG_MAP_STR, "tls.spiffe.fd_path", NULL,
+     0, FLB_FALSE, 0,
+     "Absolute path to a SPIFFE Filesystem Delivery credential folder. The "
+     "certificate, private key and per trust domain bundles are loaded from "
+     "it and reloaded when they rotate. It cannot be combined with "
+     "tls.ca_file, tls.ca_path, tls.crt_file, tls.key_file or tls.key_passwd"
+    },
+
+    {
+     FLB_CONFIG_MAP_CLIST, "tls.spiffe.allowed_ids", NULL,
+     0, FLB_FALSE, 0,
+     "Comma separated list of SPIFFE IDs. The peer certificate must carry "
+     "one of them as its URI SAN"
+    },
+
+    {
+     FLB_CONFIG_MAP_CLIST, "tls.spiffe.allowed_id_prefixes", NULL,
+     0, FLB_FALSE, 0,
+     "Comma separated list of SPIFFE ID prefixes. A peer is also accepted if "
+     "its SPIFFE ID is one of them followed by more path segments"
     },
 
     {
@@ -449,6 +472,219 @@ struct flb_tls *flb_tls_create(int mode,
     return tls;
 }
 
+struct flb_tls *flb_tls_create_spiffe(int mode,
+                                      int verify,
+                                      int debug,
+                                      const char *vhost,
+                                      const char *spiffe_fd_path)
+{
+    void *backend;
+    struct flb_tls *tls;
+    struct flb_tls_spiffe_snapshot *snapshot;
+
+    if (spiffe_fd_path == NULL) {
+        return NULL;
+    }
+
+    /* An empty path would be taken for the root of the filesystem */
+    if (spiffe_fd_path[0] == '\0') {
+        flb_error("[tls] spiffe: the path of the credential folder is empty");
+        return NULL;
+    }
+
+    snapshot = flb_tls_spiffe_snapshot_load(spiffe_fd_path);
+    if (snapshot == NULL) {
+        flb_error("[tls] spiffe: could not read the credential bundle '%s' "
+                  "from '%s'", FLB_TLS_SPIFFE_CREDENTIAL_FILE, spiffe_fd_path);
+        return NULL;
+    }
+
+    backend = tls_context_create_spiffe(verify, debug, mode, vhost, snapshot);
+    if (!backend) {
+        flb_error("[tls] spiffe: could not create TLS backend from '%s'",
+                  spiffe_fd_path);
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return NULL;
+    }
+
+    tls = flb_calloc(1, sizeof(struct flb_tls));
+    if (!tls) {
+        flb_errno();
+        tls_context_destroy(backend);
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return NULL;
+    }
+
+    tls->ctx = backend;
+    tls->api = &tls_openssl;
+    pthread_mutex_init(&tls->reload_mutex, NULL);
+
+    tls->verify = verify;
+    tls->debug = debug;
+    tls->mode = mode;
+    tls->verify_hostname = FLB_FALSE;
+    tls->system_certificates_loaded = FLB_FALSE;
+    tls->spiffe_snapshot = snapshot;
+    tls->spiffe_redacted = FLB_FALSE;
+    tls->spiffe_refresh_interval = FLB_TLS_SPIFFE_REFRESH_INTERVAL;
+    tls->spiffe_last_check = time(NULL);
+
+    if (tls_store_string(&tls->vhost, vhost) != 0 ||
+        tls_store_string(&tls->spiffe_fd_path, spiffe_fd_path) != 0) {
+        flb_tls_destroy(tls);
+        return NULL;
+    }
+
+    return tls;
+}
+
+static int tls_spiffe_allowed_set(struct flb_tls *tls, const char *ids,
+                                  int prefixes)
+{
+    int ret;
+    char *copy;
+    char **slot;
+
+    if (!tls || !tls->ctx || ids == NULL) {
+        return -1;
+    }
+
+    if (tls->verify == FLB_FALSE) {
+        flb_error("[tls] '%s' requires 'tls.verify' to be enabled",
+                  prefixes ? "tls.spiffe.allowed_id_prefixes" :
+                  "tls.spiffe.allowed_ids");
+        return -1;
+    }
+
+    /*
+     * The saved string is what a reload applies again. Get it first: on any
+     * failure neither the saved list nor the one in use have changed.
+     */
+    copy = flb_strdup(ids);
+    if (copy == NULL) {
+        flb_errno();
+        return -1;
+    }
+
+    ret = tls_context_set_spiffe_allowed_ids(tls->ctx, ids, prefixes);
+    if (ret != 0) {
+        flb_free(copy);
+        return ret;
+    }
+
+    slot = prefixes ? &tls->spiffe_allowed_id_prefixes :
+                      &tls->spiffe_allowed_ids;
+    if (*slot != NULL) {
+        flb_free(*slot);
+    }
+    *slot = copy;
+
+    /*
+     * A server cannot check the SPIFFE ID of a client which sends no
+     * certificate, so require one.
+     */
+    if (tls->mode == FLB_TLS_SERVER_MODE) {
+        return flb_tls_set_verify_client(tls, FLB_TRUE);
+    }
+
+    return 0;
+}
+
+int flb_tls_set_spiffe_allowed_ids(struct flb_tls *tls, const char *ids)
+{
+    return tls_spiffe_allowed_set(tls, ids, FLB_FALSE);
+}
+
+int flb_tls_set_spiffe_allowed_id_prefixes(struct flb_tls *tls,
+                                           const char *prefixes)
+{
+    return tls_spiffe_allowed_set(tls, prefixes, FLB_TRUE);
+}
+
+/*
+ * SPIFFE credential folders are checked by content: providers such as
+ * spiffefs do not update file timestamps, so stat(2) cannot tell a rotation.
+ * The caller must hold the reload mutex.
+ */
+static int tls_spiffe_reload_if_needed(struct flb_tls *tls)
+{
+    int ret;
+    time_t now;
+    struct flb_tls_spiffe_snapshot *previous;
+    struct flb_tls_spiffe_snapshot *snapshot;
+
+    now = time(NULL);
+    if (tls->spiffe_refresh_interval > 0 &&
+        now >= tls->spiffe_last_check &&
+        now - tls->spiffe_last_check < tls->spiffe_refresh_interval) {
+        return 0;
+    }
+    tls->spiffe_last_check = now;
+
+    snapshot = flb_tls_spiffe_snapshot_load(tls->spiffe_fd_path);
+    if (snapshot == NULL) {
+        /* It can be a remount or a provider restart: keep what we have */
+        flb_warn("[tls] spiffe: could not read the credential bundle from "
+                 "'%s', keeping the current one", tls->spiffe_fd_path);
+        return -1;
+    }
+
+    if (flb_tls_spiffe_snapshot_equal(snapshot,
+                                      tls->spiffe_snapshot) == FLB_TRUE) {
+        /* Same content as the loaded one: a redaction, if any, is over */
+        tls->spiffe_redacted = FLB_FALSE;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return 0;
+    }
+
+    if (snapshot->credential_size == 0) {
+        /* An empty credential bundle is a deliberate redaction */
+        if (tls->spiffe_redacted == FLB_FALSE) {
+            flb_error("[tls] spiffe: the credential bundle in '%s' was "
+                      "redacted, new TLS sessions are rejected",
+                      tls->spiffe_fd_path);
+        }
+        tls->spiffe_redacted = FLB_TRUE;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        return -1;
+    }
+
+    previous = tls->spiffe_snapshot;
+    tls->spiffe_snapshot = snapshot;
+
+    ret = tls->api->context_reload(tls);
+    if (ret != 0) {
+        /* Keep the last good context, the folder is read again later */
+        tls->spiffe_snapshot = previous;
+        flb_tls_spiffe_snapshot_destroy(snapshot);
+        flb_error("[tls] spiffe: detected changes in '%s' but reload failed",
+                  tls->spiffe_fd_path);
+        return -1;
+    }
+
+    tls->spiffe_redacted = FLB_FALSE;
+    flb_tls_spiffe_snapshot_destroy(previous);
+    flb_info("[tls] spiffe: reloaded credentials from '%s'", tls->spiffe_fd_path);
+
+    return 1;
+}
+
+/* The redaction state is written by the reload, under its mutex */
+static int tls_spiffe_is_redacted(struct flb_tls *tls)
+{
+    int redacted;
+
+    if (tls->spiffe_fd_path == NULL) {
+        return FLB_FALSE;
+    }
+
+    pthread_mutex_lock(&tls->reload_mutex);
+    redacted = tls->spiffe_redacted;
+    pthread_mutex_unlock(&tls->reload_mutex);
+
+    return redacted;
+}
+
 int flb_tls_reload_if_needed(struct flb_tls *tls)
 {
     int ret;
@@ -463,6 +699,12 @@ int flb_tls_reload_if_needed(struct flb_tls *tls)
     }
 
     pthread_mutex_lock(&tls->reload_mutex);
+
+    if (tls->spiffe_fd_path != NULL) {
+        ret = tls_spiffe_reload_if_needed(tls);
+        pthread_mutex_unlock(&tls->reload_mutex);
+        return ret;
+    }
 
     if (tls_should_reload_context(tls,
                                   &ca_path_status,
@@ -581,6 +823,18 @@ int flb_tls_destroy(struct flb_tls *tls)
     if (tls->ciphers != NULL) {
         flb_free(tls->ciphers);
     }
+    if (tls->spiffe_fd_path != NULL) {
+        flb_free(tls->spiffe_fd_path);
+    }
+    if (tls->spiffe_allowed_ids != NULL) {
+        flb_free(tls->spiffe_allowed_ids);
+    }
+    if (tls->spiffe_allowed_id_prefixes != NULL) {
+        flb_free(tls->spiffe_allowed_id_prefixes);
+    }
+    if (tls->spiffe_snapshot != NULL) {
+        flb_tls_spiffe_snapshot_destroy(tls->spiffe_snapshot);
+    }
 
 #if defined(FLB_SYSTEM_WINDOWS)
     if (tls->certstore_name) {
@@ -626,7 +880,8 @@ int flb_tls_set_verify_client(struct flb_tls *tls, int verify_client)
 
     tls->verify_client = verify_client;
 #if defined(FLB_SYSTEM_WINDOWS) || defined(FLB_SYSTEM_MACOS)
-    if (verify_client == FLB_TRUE && tls->ca_path == NULL && tls->ca_file == NULL) {
+    if (verify_client == FLB_TRUE && tls->ca_path == NULL && tls->ca_file == NULL &&
+        tls->spiffe_fd_path == NULL) {
         tls->system_certificates_loaded = FLB_TRUE;
     }
 #endif
@@ -904,43 +1159,257 @@ read_finished:
     return ret;
 }
 
+static uint64_t tls_monotonic_now_ms(void)
+{
+#ifdef FLB_SYSTEM_WINDOWS
+    return (uint64_t) GetTickCount64();
+#else
+    struct timespec now;
+    uint64_t seconds;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0) {
+        return (uint64_t) time(NULL) * 1000;
+    }
+
+    seconds = (uint64_t) now.tv_sec;
+    if (seconds > UINT64_MAX / 1000) {
+        return UINT64_MAX;
+    }
+
+    return seconds * 1000 + (uint64_t) now.tv_nsec / 1000000;
+#endif
+}
+
+static int tls_net_wait_ms(struct flb_tls_session *session, int operation,
+                           uint64_t deadline_ms)
+{
+    struct pollfd event;
+    uint64_t now_ms;
+    uint64_t remaining_ms;
+    int timeout;
+    int ret;
+
+    event.fd = session->connection->fd;
+    event.events = operation == FLB_TLS_WANT_WRITE ? POLLOUT : POLLIN;
+
+    while (1) {
+        timeout = -1;
+        if (deadline_ms > 0) {
+            now_ms = tls_monotonic_now_ms();
+            if (now_ms >= deadline_ms) {
+                session->connection->net_error = ETIMEDOUT;
+                return -1;
+            }
+            remaining_ms = deadline_ms - now_ms;
+            timeout = remaining_ms > (uint64_t) INT_MAX ? INT_MAX : (int) remaining_ms;
+        }
+
+        event.revents = 0;
+        ret = flb_tls_poll(&event, 1, timeout);
+        if (ret > 0) {
+            return 0;
+        }
+        if (ret == 0) {
+            session->connection->net_error = ETIMEDOUT;
+            return -1;
+        }
+#ifdef FLB_SYSTEM_WINDOWS
+        if (WSAGetLastError() != WSAEINTR) {
+#else
+        if (errno != EINTR) {
+#endif
+            return -1;
+        }
+    }
+}
+
+static uint64_t tls_deadline_after_ms(uint64_t timeout_ms)
+{
+    uint64_t now_ms;
+
+    now_ms = tls_monotonic_now_ms();
+    if (now_ms > UINT64_MAX - timeout_ms) {
+        return UINT64_MAX;
+    }
+
+    return now_ms + timeout_ms;
+}
+
+static uint64_t tls_openssl_bio_progress(BIO *bio, int is_write)
+{
+    SSL *wrapped_ssl;
+    BIO *next;
+    int depth;
+
+    depth = 0;
+    while (bio != NULL && depth < 8) {
+        wrapped_ssl = NULL;
+        if (BIO_method_type(bio) == BIO_TYPE_SSL &&
+            BIO_get_ssl(bio, &wrapped_ssl) == 1 &&
+            wrapped_ssl != NULL) {
+            bio = is_write ? SSL_get_wbio(wrapped_ssl) : SSL_get_rbio(wrapped_ssl);
+            depth++;
+            continue;
+        }
+
+        next = BIO_next(bio);
+        if (next == NULL) {
+            return is_write ? (uint64_t) BIO_number_written(bio)
+                            : (uint64_t) BIO_number_read(bio);
+        }
+
+        bio = next;
+        depth++;
+    }
+
+    return 0;
+}
+
+static uint64_t tls_session_io_progress(struct flb_tls_session *session)
+{
+    uint64_t progress;
+    struct tls_context *ctx;
+    struct tls_session *backend_session;
+    SSL *ssl;
+
+    if (session == NULL || session->tls == NULL ||
+        session->tls->api != &tls_openssl || session->ptr == NULL) {
+        return 0;
+    }
+
+    backend_session = (struct tls_session *) session->ptr;
+    ctx = backend_session->parent;
+    if (ctx == NULL) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&ctx->mutex);
+    progress = 0;
+    ssl = backend_session->ssl;
+    if (ssl != NULL) {
+        progress = tls_openssl_bio_progress(SSL_get_wbio(ssl), FLB_TRUE) +
+                   tls_openssl_bio_progress(SSL_get_rbio(ssl), FLB_FALSE);
+    }
+    pthread_mutex_unlock(&ctx->mutex);
+
+    return progress;
+}
+
+#define FLB_TLS_SYNC_WRITE_CHUNK_SIZE 16384
+
 int flb_tls_net_write(struct flb_tls_session *session,
                       const void *data, size_t len, size_t *out_len)
 {
-    size_t          total;
+    int             bounded;
     int             ret;
+    int             saved_errno;
+    size_t          to_write;
+    size_t          total;
+    uint64_t        timeout_ms;
+    uint64_t        deadline_ms;
+    uint64_t        io_progress_before;
+    uint64_t        io_progress_after;
     struct flb_tls *tls;
 
     total = 0;
+    ret = 0;
     tls = session->tls;
+    bounded = session->connection != NULL &&
+              session->connection->net != NULL &&
+              session->connection->net->io_timeout > 0;
+    timeout_ms = 0;
+    deadline_ms = 0;
+    io_progress_before = 0;
+    io_progress_after = 0;
 
-retry_write:
-    ret = tls->api->net_write(session,
-                              (unsigned char *) data + total,
-                              len - total);
-
-    if (ret == FLB_TLS_WANT_WRITE) {
-        goto retry_write;
-    }
-    else if (ret == FLB_TLS_WANT_READ) {
-        goto retry_write;
-    }
-    else if (ret < 0) {
-        *out_len = total;
-
-        return -1;
+    if (len == 0) {
+        *out_len = 0;
+        return 0;
     }
 
-    /* Update counter and check if we need to continue writing */
-    total += ret;
+    if (bounded) {
+        timeout_ms = (uint64_t) session->connection->net->io_timeout * 1000;
+        deadline_ms = tls_deadline_after_ms(timeout_ms);
+        /*
+         * Drive bounded writes through nonblocking SSL_write and poll() so an
+         * idle peer hits io_timeout instead of looping on FLB_TLS_WANT_WRITE.
+         */
+        if (flb_net_socket_nonblocking(session->connection->fd) != 0) {
+            *out_len = 0;
+            return -1;
+        }
+    }
 
-    if (total < len) {
-        goto retry_write;
+    while (total < len) {
+        if (bounded && tls_monotonic_now_ms() >= deadline_ms) {
+            session->connection->net_error = ETIMEDOUT;
+            ret = -1;
+            break;
+        }
+
+        to_write = len - total;
+        if (bounded && to_write > FLB_TLS_SYNC_WRITE_CHUNK_SIZE) {
+            to_write = FLB_TLS_SYNC_WRITE_CHUNK_SIZE;
+        }
+
+        if (bounded) {
+            io_progress_before = tls_session_io_progress(session);
+        }
+
+        ret = tls->api->net_write(session,
+                                  (unsigned char *) data + total,
+                                  to_write);
+
+        if (ret == FLB_TLS_WANT_WRITE || ret == FLB_TLS_WANT_READ) {
+            if (bounded) {
+                io_progress_after = tls_session_io_progress(session);
+                if (io_progress_after != io_progress_before) {
+                    deadline_ms = tls_deadline_after_ms(timeout_ms);
+                }
+                if (tls_net_wait_ms(session, ret, deadline_ms) != 0) {
+                    ret = -1;
+                    break;
+                }
+            }
+            continue;
+        }
+        else if (ret <= 0) {
+            ret = -1;
+            break;
+        }
+
+        /* Update counter and refresh the idle deadline on forward progress */
+        total += ret;
+        if (bounded) {
+            deadline_ms = tls_deadline_after_ms(timeout_ms);
+        }
+    }
+
+    if (bounded) {
+        saved_errno = errno;
+        if (flb_net_socket_blocking(session->connection->fd) != 0) {
+            *out_len = total;
+            return -1;
+        }
+        if (ret < 0 && session->connection->net_error == ETIMEDOUT) {
+            errno = ETIMEDOUT;
+        }
+        else {
+            errno = saved_errno;
+        }
     }
 
     *out_len = total;
 
-    return ret;
+    if (ret < 0) {
+        return -1;
+    }
+
+    if (total > INT_MAX) {
+        return INT_MAX;
+    }
+
+    return (int) total;
 }
 
 int flb_tls_net_write_async(struct flb_coro *co,
@@ -1110,6 +1579,11 @@ int flb_tls_session_create(struct flb_tls *tls,
         return -1;
     }
 #endif
+
+    if (tls_spiffe_is_redacted(tls) == FLB_TRUE) {
+        /* The SPIFFE credential was redacted: it must not be used anymore */
+        return -1;
+    }
 
     session = flb_calloc(1, sizeof(struct flb_tls_session));
 
@@ -1353,6 +1827,28 @@ int flb_tls_session_destroy(struct flb_tls_session *session)
     }
 
     return 0;
+}
+
+/*
+ * Return the number of decrypted bytes buffered by the session that the
+ * caller has not read yet, or zero when there are none. The socket does not
+ * report a read event for this data.
+ */
+int flb_tls_session_pending(struct flb_tls_session *session)
+{
+    int ret;
+
+    if (session == NULL || session->tls == NULL || session->ptr == NULL ||
+        session->tls->api->net_pending == NULL) {
+        return 0;
+    }
+
+    ret = session->tls->api->net_pending(session);
+    if (ret < 0) {
+        return 0;
+    }
+
+    return ret;
 }
 
 int flb_tls_session_invalidate(struct flb_tls_session *session)

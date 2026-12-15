@@ -416,6 +416,9 @@ struct flb_output_instance {
     char *tls_min_version;               /* Minimum protocol version of TLS */
     char *tls_max_version;               /* Maximum protocol version of TLS */
     char *tls_ciphers;                   /* TLS ciphers */
+    char *tls_spiffe_fd_path;            /* SPIFFE credential folder     */
+    char *tls_spiffe_allowed_ids;        /* Allowed peer SPIFFE IDs      */
+    char *tls_spiffe_allowed_id_prefixes; /* Allowed peer ID prefixes    */
 # if defined(FLB_SYSTEM_WINDOWS)
     char *tls_win_certstore_name;            /* CertStore Name (Windows) */
     int tls_win_use_enterprise_certstore;    /* Use enterprise CertStore */
@@ -1387,6 +1390,17 @@ static inline void flb_output_return(int ret, struct flb_coro *co) {
     out_flush = (struct flb_output_flush *) co->data;
     o_ins = out_flush->o_ins;
     task = out_flush->task;
+
+    /*
+     * The engine only handles the flush results listed below. Any other
+     * value returned by a plugin (e.g: a negative error code) is an error,
+     * otherwise the task would never be completed.
+     */
+    if (ret != FLB_OK && ret != FLB_RETRY && ret != FLB_ERROR &&
+        ret != FLB_THROTTLE) {
+        ret = FLB_ERROR;
+    }
+
     ret = flb_output_throttle_complete(out_flush, ret);
 
     if (out_flush->processed_event_chunk) {

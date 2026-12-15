@@ -18,6 +18,7 @@ set(src
   flb_hash_table.c
   flb_help.c
   flb_pack.c
+  flb_parser_limits.c
   flb_pack_json.c
   flb_pack_gelf.c
   flb_json.c
@@ -184,6 +185,7 @@ if(FLB_TLS)
   set(src
     ${src}
     "tls/flb_tls.c"
+    "tls/flb_tls_spiffe.c"
     "flb_oauth2.c"
     "flb_oauth2_jwt.c"
     )
